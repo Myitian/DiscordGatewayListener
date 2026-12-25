@@ -12,7 +12,7 @@ abstract class DecompressorWrapper : IDisposable
         return compression switch
         {
             TransportCompression.None => NoneDecompressorWrapper.Instance,
-            TransportCompression.ZlibStream => new DeflateDecompressorWrapper(),
+            TransportCompression.ZlibStream => new ZLibDecompressorWrapper(),
             TransportCompression.ZstdStream => new ZstandardDecompressorWrapper(),
             _ => throw new ArgumentOutOfRangeException(nameof(compression))
         };
@@ -33,9 +33,9 @@ sealed class NoneDecompressorWrapper : DecompressorWrapper
     {
     }
 }
-sealed class DeflateDecompressorWrapper : DecompressorWrapper
+sealed class ZLibDecompressorWrapper : DecompressorWrapper
 {
-    private readonly DeflateDecoder _decoder = new();
+    private readonly ZLibDecoder _decoder = new();
     public override OperationStatus Decompress(scoped ReadOnlySpan<byte> source, scoped Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
         return _decoder.Decompress(source, destination, out bytesConsumed, out bytesWritten);

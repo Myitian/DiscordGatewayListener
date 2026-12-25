@@ -23,16 +23,19 @@ sealed class GatewayListener : IDisposable
 
     public Uri WebSocketUrl { get; }
     public TransportCompression Compression { get; }
-    public long LatencyUnits => Interlocked.Read(ref _latency);
+    public long RawLatencyUnits => Interlocked.Read(ref _latency);
+    public double LatencyMilliseconds => Interlocked.Read(ref _latency) is long latency and not -1 ?
+        (double)(latency * 500) / Stopwatch.Frequency :
+        double.NaN;
     public TimeSpan? Latency => Interlocked.Read(ref _latency) is long latency and not -1 ?
         TimeSpan.FromSeconds((double)latency / (Stopwatch.Frequency * 2)) :
         null;
-    public event Action<GatewayListener, ReadOnlySpan<byte>, ulong, string>? OnDispatchEvent;
-    public event Action<GatewayListener, bool>? OnInvalidSessionEvent;
-    public event Action<GatewayListener, ReadOnlySpan<byte>>? OnReconnectEvent;
-    public event Action<GatewayListener, int, ReadOnlySpan<byte>>? OnGatewayCloseEvent;
-    public event Action<GatewayListener>? OnHeartbeat;
-    public event Action<GatewayListener>? OnClosing;
+    public event Action<GatewayListener, ReadOnlySpan<byte>, ulong, string>? DispatchEventReceived;
+    public event Action<GatewayListener, bool>? InvalidSessionEventReceived;
+    public event Action<GatewayListener, ReadOnlySpan<byte>>? ReconnectEventReceived;
+    public event Action<GatewayListener, int, ReadOnlySpan<byte>>? GatewayCloseEventReceived;
+    public event Action<GatewayListener>? HeartbeatReceived;
+    public event Action<GatewayListener>? Closing;
 
     public GatewayListener(Uri url, int version = 10, TransportCompression compression = TransportCompression.None)
     {
@@ -103,7 +106,7 @@ sealed class GatewayListener : IDisposable
                 {
                     try
                     {
-                        OnClosing?.Invoke(this);
+                        Closing?.Invoke(this);
                     }
                     catch
                     {
@@ -128,182 +131,195 @@ sealed class GatewayListener : IDisposable
     }
     private async Task MessageReceiver(JsonElement identify)
     {
-        await Task.Yield();
-        if (_ws is not ClientWebSocket ws)
-            throw new InvalidOperationException("WebSocket is not connected");
-        using PooledArray<byte> recvBuffer = new(4096);
-        using PooledArray<byte> decompBuffer = new(4096);
-        using PooledMemoryStream ms = new();
-        DecompressorWrapper? decompressor = Compression is TransportCompression.None ?
-            null :
-            DecompressorWrapper.Create(Compression);
-        bool singleSegment = true;
-        int remaining = 0;
-        while (!_cts.IsCancellationRequested)
+        try
         {
-            ValueWebSocketReceiveResult result = await ws.ReceiveAsync(recvBuffer.AsMemory(remaining), default)
-                .ConfigureAwait(false);
-            if (result.MessageType is WebSocketMessageType.Close)
+            await Task.Yield();
+            if (_ws is not ClientWebSocket ws)
+                throw new InvalidOperationException("WebSocket is not connected");
+            using PooledArray<byte> recvBuffer = new(4096);
+            using PooledArray<byte> decompBuffer = new(4096);
+            using PooledMemoryStream ms = new();
+            DecompressorWrapper? decompressor = Compression is TransportCompression.None ?
+                null :
+                DecompressorWrapper.Create(Compression);
+            bool singleSegment = true;
+            int remaining = 0;
+            while (!_cts.IsCancellationRequested)
             {
-                await HandleClose().ConfigureAwait(false);
-                return;
-            }
-            ReadOnlyMemory<byte> recvMemory = recvBuffer.AsMemory(0, remaining + result.Count);
-            bool isComplete = result.EndOfMessage
-                & (Compression is not TransportCompression.ZlibStream || recvMemory.Span.EndsWith(Z_SYNC_FLUSH));
-            if (!isComplete)
-                singleSegment = false;
-            ReadOnlyMemory<byte> payload = default;
-            if (decompressor is null)
-            {
-                if (singleSegment)
-                    payload = recvMemory;
-                else
-                    ms.Write(recvMemory.Span);
-            }
-            else
-            {
-                ReadOnlySpan<byte> remainingSpan = recvMemory.Span;
-                int bytesConsumed;
-                do
+                ValueWebSocketReceiveResult result = await ws.ReceiveAsync(recvBuffer.AsMemory(remaining), default)
+                    .ConfigureAwait(false);
+                if (result.MessageType is WebSocketMessageType.Close)
                 {
-                    if (!Decompress(decompressor, remainingSpan, decompBuffer.AsSpan(), out bytesConsumed, out int bytesWritten))
-                        throw new InvalidDataException("Failed to decompress data");
-                    ms.Write(decompBuffer.AsSpan(0, bytesWritten));
-                    remainingSpan = remainingSpan[bytesConsumed..];
+                    await HandleClose().ConfigureAwait(false);
+                    return;
                 }
-                while (bytesConsumed is not 0 && !remainingSpan.IsEmpty);
-                if (remainingSpan.IsEmpty)
-                    remaining = 0;
-                else if (isComplete)
-                    throw new InvalidDataException("Received extra data after decompression");
+                ReadOnlyMemory<byte> recvMemory = recvBuffer.AsMemory(0, remaining + result.Count);
+                bool isComplete = result.EndOfMessage
+                    & (Compression is not TransportCompression.ZlibStream || recvMemory.Span.EndsWith(Z_SYNC_FLUSH));
+                if (!isComplete)
+                    singleSegment = false;
+                ReadOnlyMemory<byte> payload = default;
+                if (decompressor is null)
+                {
+                    if (singleSegment)
+                        payload = recvMemory;
+                    else
+                        ms.Write(recvMemory.Span);
+                }
                 else
                 {
-                    remainingSpan.CopyTo(recvBuffer.AsSpan());
-                    remaining = remainingSpan.Length;
-                }
-            }
-            if (isComplete)
-            {
-                if (payload.IsEmpty)
-                    payload = ms.GetBuffer();
-                int? operation = null;
-                ReadOnlyMemory<byte> data = default;
-                ulong? sequence = null;
-                string? eventName = null;
-                try
-                {
-                    Utf8JsonReader reader = new(payload.Span);
-                    ReadOrThrow(ref reader);
-                    if (reader.TokenType is not JsonTokenType.StartObject)
-                        throw new JsonException("Expected start of JSON object");
-                    while (reader.Read() && reader.TokenType is not JsonTokenType.EndObject)
+                    ReadOnlySpan<byte> remainingSpan = recvMemory.Span;
+                    bool done;
+                    do
                     {
-                        Debug.Assert(reader.TokenType is JsonTokenType.PropertyName);
-                        if (reader.ValueTextEquals("op"u8))
-                        {
-                            ReadOrThrow(ref reader);
-                            operation = reader.GetInt32();
-                        }
-                        else if (reader.ValueTextEquals("d"u8))
-                        {
-                            ReadOrThrow(ref reader);
-                            int start = (int)reader.TokenStartIndex;
-                            reader.Skip();
-                            int end = (int)reader.BytesConsumed;
-                            data = payload[start..end];
-                        }
-                        else if (reader.ValueTextEquals("s"u8))
-                        {
-                            ReadOrThrow(ref reader);
-                            sequence = reader.TokenType switch
-                            {
-                                JsonTokenType.Null => null,
-                                JsonTokenType.Number => reader.GetUInt64(),
-                                _ => throw new JsonException("Expected number or null value for 's' property"),
-                            };
-                        }
-                        else if (reader.ValueTextEquals("t"u8))
-                        {
-                            ReadOrThrow(ref reader);
-                            eventName = reader.GetString();
-                        }
-                        else
-                        {
-                            reader.Skip();
-                        }
+                        if (!Decompress(
+                            decompressor,
+                            remainingSpan,
+                            decompBuffer.AsSpan(),
+                            out int bytesConsumed,
+                            out int bytesWritten,
+                            out done))
+                            throw new InvalidDataException("Failed to decompress data");
+                        ms.Write(decompBuffer.AsSpan(0, bytesWritten));
+                        remainingSpan = remainingSpan[bytesConsumed..];
                     }
-                    if (operation is null || data.IsEmpty)
-                        throw new JsonException("Missing required fields");
-                    if (operation is 0 && (sequence is null || eventName is null))
-                        throw new JsonException("Missing required fields for opcode 0");
+                    while (!done);
+                    if (remainingSpan.IsEmpty)
+                        remaining = 0;
+                    else if (isComplete)
+                        throw new InvalidDataException("Received extra data after decompression");
+                    else
+                    {
+                        remainingSpan.CopyTo(recvBuffer.AsSpan());
+                        remaining = remainingSpan.Length;
+                    }
                 }
-                catch (JsonException ex)
+                if (isComplete)
                 {
-                    // exception in JSON parsing
-                    operation = null;
+                    if (payload.IsEmpty)
+                        payload = ms.GetBuffer();
+                    int? operation = null;
+                    ReadOnlyMemory<byte> data = default;
+                    ulong? sequence = null;
+                    string? eventName = null;
+                    try
+                    {
+                        Utf8JsonReader reader = new(payload.Span);
+                        ReadOrThrow(ref reader);
+                        if (reader.TokenType is not JsonTokenType.StartObject)
+                            throw new JsonException("Expected start of JSON object");
+                        while (reader.Read() && reader.TokenType is not JsonTokenType.EndObject)
+                        {
+                            Debug.Assert(reader.TokenType is JsonTokenType.PropertyName);
+                            if (reader.ValueTextEquals("op"u8))
+                            {
+                                ReadOrThrow(ref reader);
+                                operation = reader.GetInt32();
+                            }
+                            else if (reader.ValueTextEquals("d"u8))
+                            {
+                                ReadOrThrow(ref reader);
+                                int start = (int)reader.TokenStartIndex;
+                                reader.Skip();
+                                int end = (int)reader.BytesConsumed;
+                                data = payload[start..end];
+                            }
+                            else if (reader.ValueTextEquals("s"u8))
+                            {
+                                ReadOrThrow(ref reader);
+                                sequence = reader.TokenType switch
+                                {
+                                    JsonTokenType.Null => null,
+                                    JsonTokenType.Number => reader.GetUInt64(),
+                                    _ => throw new JsonException("Expected number or null value for 's' property"),
+                                };
+                            }
+                            else if (reader.ValueTextEquals("t"u8))
+                            {
+                                ReadOrThrow(ref reader);
+                                eventName = reader.GetString();
+                            }
+                            else
+                            {
+                                reader.Skip();
+                            }
+                        }
+                        if (operation is null || data.IsEmpty)
+                            throw new JsonException("Missing required fields");
+                        if (operation is 0 && (sequence is null || eventName is null))
+                            throw new JsonException("Missing required fields for opcode 0");
+                    }
+                    catch (JsonException ex)
+                    {
+                        // exception in JSON parsing
+                        operation = null;
+                    }
+                    if (sequence is not null)
+                        Interlocked.Exchange(ref _lastSeq, sequence.Value);
+                    switch (operation)
+                    {
+                        case 0: // Dispatch
+                            try
+                            {
+                                DispatchEventReceived?.Invoke(this, data.Span, sequence!.Value, eventName!);
+                            }
+                            catch (Exception ex)
+                            {
+                            }
+                            break;
+                        case 7: // Reconnect
+                            await HandleReconnectAsync(data).ConfigureAwait(false);
+                            break;
+                        case 9: // Invalid Session
+                            await HandleInvalidSessionAsync(data).ConfigureAwait(false);
+                            break;
+                        case 10: // Hello
+                            HandleHello(ref identify, data);
+                            break;
+                        case 11: // Heartbeat ACK
+                            long start = Interlocked.Exchange(ref _currentHeartbeat, -1);
+                            if (start >= 0)
+                                Interlocked.Exchange(ref _latency, Stopwatch.GetTimestamp() - start);
+                            try
+                            {
+                                HeartbeatReceived?.Invoke(this);
+                            }
+                            catch (Exception ex)
+                            {
+                            }
+                            break;
+
+                        case 1: // Heartbeat
+                        case 2: // Identify
+                        case 3: // Presence Update
+                        case 4: // Voice State Update
+                        case 6: // Resume
+                        case 8: // Request Guild Members
+                        case 31: // Request Soundboard Sounds
+                        case 43: // Request Channel Info
+                                 // should not be received from the gateway, ignore
+                            break;
+
+                        case >= 1000: // Gateway Close
+                            await HandleGatewayCloseAsync(operation.Value, data).ConfigureAwait(false);
+                            break;
+
+                        case null:
+                            // failed to parse JSON, ignore
+                            break;
+
+                        default:
+                            // unknown opcode, ignore
+                            break;
+                    }
+                    ms.SetLength(0);
+                    singleSegment = true;
                 }
-                if (sequence is not null)
-                    Interlocked.Exchange(ref _lastSeq, sequence.Value);
-                switch (operation)
-                {
-                    case 0: // Dispatch
-                        try
-                        {
-                            OnDispatchEvent?.Invoke(this, data.Span, sequence!.Value, eventName!);
-                        }
-                        catch (Exception ex)
-                        {
-                        }
-                        break;
-                    case 7: // Reconnect
-                        await HandleReconnectAsync(data).ConfigureAwait(false);
-                        break;
-                    case 9: // Invalid Session
-                        await HandleInvalidSessionAsync(data).ConfigureAwait(false);
-                        break;
-                    case 10: // Hello
-                        HandleHello(ref identify, data);
-                        break;
-                    case 11: // Heartbeat ACK
-                        long start = Interlocked.Exchange(ref _currentHeartbeat, -1);
-                        if (start >= 0)
-                            Interlocked.Exchange(ref _latency, Stopwatch.GetTimestamp() - start);
-                        try
-                        {
-                            OnHeartbeat?.Invoke(this);
-                        }
-                        catch (Exception ex)
-                        {
-                        }
-                        break;
-
-                    case 1: // Heartbeat
-                    case 2: // Identify
-                    case 3: // Presence Update
-                    case 4: // Voice State Update
-                    case 6: // Resume
-                    case 8: // Request Guild Members
-                    case 31: // Request Soundboard Sounds
-                    case 43: // Request Channel Info
-                        // should not be received from the gateway, ignore
-                        break;
-
-                    case >= 1000: // Gateway Close
-                        await HandleGatewayCloseAsync(operation.Value, data).ConfigureAwait(false);
-                        break;
-
-                    case null:
-                        // failed to parse JSON, ignore
-                        break;
-
-                    default:
-                        // unknown opcode, ignore
-                        break;
-                }
-                ms.SetLength(0);
-                singleSegment = true;
             }
+        }
+        catch (Exception ex)
+        {
+            await CloseAsync().ConfigureAwait(false);
         }
     }
     private async ValueTask HandleReconnectAsync(ReadOnlyMemory<byte> data)
@@ -311,7 +327,7 @@ sealed class GatewayListener : IDisposable
         await CloseAsync().ConfigureAwait(false);
         try
         {
-            OnReconnectEvent?.Invoke(this, data.Span);
+            ReconnectEventReceived?.Invoke(this, data.Span);
         }
         catch (Exception ex)
         {
@@ -330,7 +346,7 @@ sealed class GatewayListener : IDisposable
         };
         try
         {
-            OnInvalidSessionEvent?.Invoke(this, reconnect);
+            InvalidSessionEventReceived?.Invoke(this, reconnect);
         }
         catch (Exception ex)
         {
@@ -341,7 +357,7 @@ sealed class GatewayListener : IDisposable
         await CloseAsync().ConfigureAwait(false);
         try
         {
-            OnGatewayCloseEvent?.Invoke(this, operation, data.Span);
+            GatewayCloseEventReceived?.Invoke(this, operation, data.Span);
         }
         catch (Exception ex)
         {
@@ -440,7 +456,7 @@ sealed class GatewayListener : IDisposable
                 {
                     try
                     {
-                        OnClosing?.Invoke(this);
+                        Closing?.Invoke(this);
                     }
                     catch
                     {
@@ -511,10 +527,12 @@ sealed class GatewayListener : IDisposable
           scoped ReadOnlySpan<byte> source,
           scoped Span<byte> destination,
           out int bytesConsumed,
-          out int bytesWritten)
+          out int bytesWritten,
+          out bool done)
     {
         OperationStatus status = decompressor.Decompress(source, destination, out bytesConsumed, out bytesWritten);
-        return status is OperationStatus.Done or OperationStatus.NeedMoreData;
+        done = status is OperationStatus.Done or OperationStatus.NeedMoreData;
+        return status is not OperationStatus.InvalidData;
     }
     private static void ReadOrThrow(scoped ref Utf8JsonReader reader)
     {

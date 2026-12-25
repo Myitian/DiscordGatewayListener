@@ -39,18 +39,18 @@ static class Program
         ws.Options.Proxy = WebRequest.DefaultWebProxy;
         Uri uri = await GatewayListener.GetGatewayUrl(client);
         using ManualResetEventSlim ev = new(false);
-        using GatewayListener listener = await GatewayListener.ConnectAsync(ws, uri);
+        using GatewayListener listener = await GatewayListener.ConnectAsync(ws, uri, compression: TransportCompression.ZstdStream);
         Console.CancelKeyPress += async (s, e) =>
         {
             e.Cancel = true;
             await listener.CloseAsync();
         };
-        listener.OnDispatchEvent += Listener_OnDispatchEvent;
-        listener.OnGatewayCloseEvent += Listener_OnGatewayCloseEvent;
-        listener.OnInvalidSessionEvent += Listener_OnInvalidSessionEvent;
-        listener.OnReconnectEvent += Listener_OnReconnectEvent;
-        listener.OnHeartbeat += Listener_OnHeartbeat;
-        listener.OnClosing += (sender) =>
+        listener.DispatchEventReceived += Listener_OnDispatchEvent;
+        listener.GatewayCloseEventReceived += Listener_OnGatewayCloseEvent;
+        listener.InvalidSessionEventReceived += Listener_OnInvalidSessionEvent;
+        listener.ReconnectEventReceived += Listener_OnReconnectEvent;
+        listener.HeartbeatReceived += Listener_OnHeartbeat;
+        listener.Closing += (sender) =>
         {
             Console.ForegroundColor = ConsoleColor.Yellow;
             Console.WriteLine("Closing...");
@@ -100,7 +100,7 @@ static class Program
         Console.ForegroundColor = ConsoleColor.Yellow;
         Console.WriteLine($"[{DateTime.Now:O}] Heartbeat ACK");
         Console.ResetColor();
-        Console.WriteLine($"Latency: {listener.Latency}");
+        Console.WriteLine($"Latency: {listener.LatencyMilliseconds}ms");
     }
 
     public static GatewayIntent GetPossibleIntentByEventName(string eventName)
